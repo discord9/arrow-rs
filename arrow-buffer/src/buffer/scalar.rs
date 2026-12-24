@@ -119,13 +119,52 @@ impl<T: ArrowNativeType> ScalarBuffer<T> {
         Self::from(Buffer::from_owner(owner, view))
     }
 
+    /// Creates a scalar buffer retaining an owner for a borrowed mutable view.
+    ///
+    /// The view returned by `view` becomes the complete buffer, and its capacity
+    /// is measured in elements of `T`. The returned buffer allows mutation only
+    /// through [`Self::try_as_mut_slice`] while the owner remains unique.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity overflows in bytes, exceeds `isize::MAX`, is
+    /// smaller than the view, or the view is not aligned for `T`.
+    pub fn from_mutable_owner<O, F>(owner: O, view: F) -> Self
+    where
+        O: crate::alloc::Allocation + 'static,
+        F: for<'a> FnOnce(&'a mut O) -> (&'a mut [T], usize),
+    {
+        Self::from(Buffer::from_mutable_owner(owner, view))
+    }
+
     /// Recovers the owner if this buffer uniquely owns its complete view.
     ///
     /// On failure, returns the original buffer unchanged without copying if it
     /// is shared, sliced, uses a different owner type, or was not created with
-    /// [`Self::from_owner`].
+    /// [`Self::from_owner`] or [`Self::from_mutable_owner`].
     pub fn try_into_owner<O: crate::alloc::Allocation + 'static>(self) -> Result<O, Self> {
         self.buffer.try_into_owner().map_err(Self::from)
+    }
+
+    /// Returns a mutable slice over the complete buffer if it is uniquely owned
+    /// and was created with [`Self::from_mutable_owner`] for the same element
+    /// type.
+    ///
+    /// Returns `None` without modifying the buffer if the buffer is shared,
+    /// sliced, uses the standard allocator, or was created for a different
+    /// element type of the same width.
+    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+        self.buffer.try_as_mut_slice::<T>()
+    }
+
+    /// Returns true if this buffer is backed by a custom allocation rather than
+    /// the standard Rust allocator.
+    ///
+    /// Only custom allocations can be modified in place with
+    /// [`Self::try_as_mut_slice`]; a standard allocation is reused through
+    /// [`Buffer::into_mutable`] instead.
+    pub fn is_custom(&self) -> bool {
+        matches!(self.buffer.deallocation(), Deallocation::Custom(..))
     }
 
     /// Free up unused memory.
@@ -374,6 +413,155 @@ mod tests {
         let buffer = ScalarBuffer::<i32>::from(buffer);
         let buffer = buffer.try_into_owner::<Vec<i32>>().unwrap_err();
         assert_eq!(&buffer, &[1, 2]);
+    }
+
+    #[test]
+    fn mutable_owner_writes_and_recovers() {
+        let values = vec![1_i32, 2, 3];
+        let ptr = values.as_ptr();
+        let mut buffer = ScalarBuffer::<i32>::from_mutable_owner(values, |v| {
+            let capacity = v.capacity();
+            (v.as_mut_slice(), capacity)
+        });
+        assert_eq!(buffer.inner().as_ptr(), ptr.cast::<u8>());
+        {
+            let slice = buffer.try_as_mut_slice().unwrap();
+            slice[0] = 10;
+            slice.iter_mut().for_each(|v| *v += 1);
+        }
+        assert_eq!(&buffer, &[11, 3, 4]);
+        assert_eq!(buffer.inner().as_ptr(), ptr.cast::<u8>());
+
+        let buffer = buffer.try_into_owner::<Vec<u8>>().unwrap_err();
+        assert_eq!(&buffer, &[11, 3, 4]);
+        let owner = buffer.try_into_owner::<Vec<i32>>().unwrap();
+        assert_eq!(owner, vec![11, 3, 4]);
+        assert_eq!(owner.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn mutable_owner_rejects_unsupported_views() {
+        fn writable() -> ScalarBuffer<i32> {
+            ScalarBuffer::<i32>::from_mutable_owner(vec![1_i32, 2, 3], |v| {
+                let capacity = v.capacity();
+                (v.as_mut_slice(), capacity)
+            })
+        }
+
+        let mut shared = writable();
+        let clone = shared.clone();
+        assert!(shared.try_as_mut_slice().is_none());
+        drop(clone);
+        assert!(shared.try_as_mut_slice().is_some());
+
+        let mut full_slice = ScalarBuffer::new(writable().into_inner(), 0, 3);
+        full_slice.try_as_mut_slice().unwrap()[0] = 5;
+        assert_eq!(&full_slice, &[5, 2, 3]);
+
+        assert!(writable().slice(1, 2).try_as_mut_slice().is_none());
+
+        let mut shortened = ScalarBuffer::<i32>::new(writable().into_inner(), 0, 2);
+        assert!(shortened.try_as_mut_slice().is_none());
+
+        let mut read_only =
+            ScalarBuffer::<i32>::from_owner(vec![1_i32, 2, 3], |v| (v.as_slice(), v.capacity()));
+        assert!(read_only.try_as_mut_slice().is_none());
+
+        let owner = Arc::new(vec![1_i32, 2]);
+        let ptr = NonNull::new(owner.as_ptr().cast_mut().cast()).unwrap();
+        let len = std::mem::size_of_val(owner.as_slice());
+        // SAFETY: `owner` retains the allocation described by `ptr` and `len`.
+        let custom = unsafe { Buffer::from_custom_allocation(ptr, len, owner) };
+        let mut custom = ScalarBuffer::<i32>::from(custom);
+        assert!(custom.try_as_mut_slice().is_none());
+
+        let mut reinterpreted = ScalarBuffer::<u32>::from(writable().into_inner());
+        assert!(reinterpreted.try_as_mut_slice().is_none());
+        assert_eq!(&reinterpreted, &[1_u32, 2, 3]);
+        let mut original = ScalarBuffer::<i32>::from(reinterpreted.into_inner());
+        original.try_as_mut_slice().unwrap()[0] = 9;
+        assert_eq!(&original, &[9, 2, 3]);
+    }
+
+    #[test]
+    fn inline_array_owner_roundtrip() {
+        let mut buffer = ScalarBuffer::from_mutable_owner([1_i32, 2, 3], |v| {
+            let capacity = v.len();
+            (v.as_mut_slice(), capacity)
+        });
+        assert_eq!(buffer.inner().capacity(), 12);
+        buffer.try_as_mut_slice().unwrap()[1] = 5;
+        assert_eq!(&buffer, &[1, 5, 3]);
+
+        let owner = buffer.try_into_owner::<[i32; 3]>().unwrap();
+        assert_eq!(owner, [1, 5, 3]);
+    }
+
+    #[test]
+    fn empty_owner_view_roundtrip() {
+        let buffer = ScalarBuffer::<i32>::from_owner(Vec::new(), |v| (v.as_slice(), v.capacity()));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.inner().len(), 0);
+        assert!(buffer.try_into_owner::<Vec<i32>>().unwrap().is_empty());
+
+        let mut buffer = ScalarBuffer::<i32>::from_mutable_owner(Vec::new(), |v| {
+            let capacity = v.capacity();
+            (v.as_mut_slice(), capacity)
+        });
+        assert_eq!(buffer.try_as_mut_slice().map(|v| v.len()), Some(0));
+        assert!(buffer.try_into_owner::<Vec<i32>>().unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_allocation_predicate() {
+        let owner = vec![1_i32, 2, 3];
+        assert!(!ScalarBuffer::from(owner.clone()).is_custom());
+
+        let read_only = ScalarBuffer::from_owner(owner.clone(), |v| (v.as_slice(), v.len()));
+        assert!(read_only.is_custom());
+
+        let writable = ScalarBuffer::from_mutable_owner(owner, |v| {
+            let capacity = v.len();
+            (v.as_mut_slice(), capacity)
+        });
+        assert!(writable.is_custom());
+    }
+
+    #[test]
+    fn mutable_owner_drops_once_on_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Owner {
+            values: Vec<i32>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owner = Owner {
+            values: vec![1, 2, 3],
+            drops: Arc::clone(&drops),
+        };
+        let mut buffer = ScalarBuffer::<i32>::from_mutable_owner(owner, |v| {
+            let capacity = v.values.capacity();
+            (v.values.as_mut_slice(), capacity)
+        });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let values = buffer.try_as_mut_slice().unwrap();
+            values[0] = 7;
+            panic!("intentional panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(&buffer, &[7, 2, 3]);
+        drop(buffer);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
