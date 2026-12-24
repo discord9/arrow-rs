@@ -928,10 +928,17 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     ///
     /// # Buffer Reuse
     ///
-    /// If the underlying buffers are not shared with other arrays,  mutates the
-    /// underlying buffer in place, without allocating.
+    /// If the values buffer is a uniquely owned custom allocation created with
+    /// [`ScalarBuffer::from_mutable_owner`], mutates it in place without
+    /// allocating.
     ///
-    /// If the underlying buffer is shared, returns Err(self)
+    /// Otherwise the values are mutated through [`Self::into_builder`], which
+    /// reuses a uniquely owned standard allocation and returns `Err(self)` if
+    /// the buffers are shared with another array.
+    ///
+    /// Returns `Err(self)` for a custom allocation that does not permit
+    /// mutation. Such a buffer is never rebuilt, as rebuilding it from its
+    /// logical length would discard bytes its owner still tracks.
     ///
     /// # Null Handling
     ///
@@ -967,10 +974,18 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     /// let c = a.unary_mut(|x| x * 2 + 1).unwrap();
     /// assert_eq!(c, Int32Array::from(vec![Some(11), Some(15), None]));
     /// ```
-    pub fn unary_mut<F>(self, op: F) -> Result<PrimitiveArray<T>, PrimitiveArray<T>>
+    pub fn unary_mut<F>(mut self, op: F) -> Result<PrimitiveArray<T>, PrimitiveArray<T>>
     where
         F: Fn(T::Native) -> T::Native,
     {
+        if self.values.is_custom() {
+            if let Some(values) = self.values.try_as_mut_slice() {
+                values.iter_mut().for_each(|v| *v = op(*v));
+                return Ok(self);
+            }
+            return Err(self);
+        }
+
         let mut builder = self.into_builder()?;
         builder
             .values_slice_mut()
@@ -3097,6 +3112,98 @@ mod tests {
         let array: Int32Array = Int32Array::from(vec![Some(5), Some(7), None]);
         let c = array.unary_mut(|x| x * 2 + 1).unwrap();
         assert_eq!(c, Int32Array::from(vec![Some(11), Some(15), None]));
+    }
+
+    #[test]
+    fn test_unary_mut_mutable_owner() {
+        let values = vec![5_i32, 7, 0];
+        let ptr = values.as_ptr();
+        let buffer = ScalarBuffer::<i32>::from_mutable_owner(values, |v| {
+            let capacity = v.capacity();
+            (v.as_mut_slice(), capacity)
+        });
+        let array = Int32Array::new(buffer, Some(NullBuffer::from(vec![true, true, false])));
+        let out = array.unary_mut(|x| x * 2 + 1).unwrap();
+        assert_eq!(out, Int32Array::from(vec![Some(11), Some(15), None]));
+        assert!(out.is_null(2));
+        assert_eq!(out.values().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_unary_mut_mutable_owner_failure_keeps_state() {
+        let values = vec![5_i32, 7, 0];
+        let ptr = values.as_ptr();
+        let buffer = ScalarBuffer::<i32>::from_mutable_owner(values, |v| {
+            let capacity = v.capacity();
+            (v.as_mut_slice(), capacity)
+        });
+        let array = Int32Array::new(buffer, Some(NullBuffer::from(vec![true, true, false])));
+        let shared = array.clone();
+
+        let err = array.unary_mut(|x| x * 2 + 1).unwrap_err();
+        assert_eq!(err, shared);
+        assert_eq!(err.values().as_ptr(), ptr);
+        drop(shared);
+
+        let out = err.unary_mut(|x| x + 1).unwrap();
+        assert_eq!(out, Int32Array::from(vec![Some(6), Some(8), None]));
+        assert!(out.is_null(2));
+        assert_eq!(out.values().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_unary_mut_shared_nulls_stays_in_place() {
+        let values = vec![1_i64, 2, 3];
+        let ptr = values.as_ptr();
+        let buffer = ScalarBuffer::<i64>::from_mutable_owner(values, |v| {
+            let capacity = v.capacity();
+            (v.as_mut_slice(), capacity)
+        });
+        let array =
+            TimestampNanosecondArray::new(buffer, Some(NullBuffer::from(vec![true, true, false])))
+                .with_timezone("+02:00");
+        let data_type = array.data_type().clone();
+        let shared_nulls = array.nulls().unwrap().clone();
+
+        let out = array.unary_mut(|v| v * 2).unwrap();
+        assert_eq!(out.data_type(), &data_type);
+        assert_eq!(out.values().as_ptr(), ptr);
+        assert_eq!(out.values(), &[2, 4, 6]);
+        assert_eq!(out.null_count(), 1);
+        assert!(out.is_null(2));
+        assert_eq!(
+            out.nulls().unwrap().inner().inner().as_ptr(),
+            shared_nulls.inner().inner().as_ptr()
+        );
+    }
+
+    #[test]
+    fn test_unary_mut_rejected_custom_view_is_not_rebuilt() {
+        #[repr(align(8))]
+        struct Owner([i32; 3]);
+
+        let buffer = ScalarBuffer::<i32>::from_mutable_owner(Owner([1, 2, 3]), |o| {
+            let capacity = o.0.len();
+            (o.0.as_mut_slice(), capacity)
+        });
+        // The 12 byte view cannot be borrowed as 3 elements of `i64`, and rebuilding
+        // it would truncate it to the 8 bytes of the single `i64` element
+        let values = ScalarBuffer::<i64>::from(buffer.into_inner());
+        let nulls = NullBuffer::from(vec![true, false]).slice(1, 1);
+        let array = Int64Array::new(values, Some(nulls));
+        let data_type = array.data_type().clone();
+
+        let err = array.unary_mut(|v| v + 1).unwrap_err();
+        assert_eq!(err.data_type(), &data_type);
+
+        let (_, values, nulls) = err.into_parts();
+        assert_eq!(values.inner().len(), 12);
+        let nulls = nulls.unwrap();
+        assert_eq!(nulls.offset(), 1);
+        assert!(nulls.is_null(0));
+
+        let owner = values.try_into_owner::<Owner>().unwrap();
+        assert_eq!(owner.0, [1, 2, 3]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::alloc::Layout;
+use std::any::TypeId;
 use std::fmt::Debug;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -103,7 +104,31 @@ unsafe impl Sync for Buffer where Bytes: Sync {}
 
 struct StoredOwner<O>(O);
 
+struct WritableOwner {
+    element: TypeId,
+    owner: Arc<dyn Allocation>,
+}
+
 impl Buffer {
+    /// Validates the capacity, in elements of `T`, of a typed view that is `len`
+    /// bytes long, returning the capacity in bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity overflows in bytes, exceeds `isize::MAX`, or is
+    /// smaller than `len`.
+    fn checked_capacity<T: ArrowNativeType>(len: usize, capacity: usize) -> usize {
+        let capacity = capacity
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("capacity overflow");
+        assert!(
+            isize::try_from(capacity).is_ok(),
+            "capacity exceeds isize::MAX bytes"
+        );
+        assert!(capacity >= len, "capacity is smaller than view");
+        capacity
+    }
+
     /// Creates a buffer retaining an owner for a borrowed typed view.
     ///
     /// The view and capacity are measured in elements of `T`. The buffer covers
@@ -123,14 +148,7 @@ impl Buffer {
         let (ptr, len, capacity) = {
             let (slice, capacity) = view(&owner.0);
             let len = std::mem::size_of_val(slice);
-            let capacity = capacity
-                .checked_mul(std::mem::size_of::<T>())
-                .expect("capacity overflow");
-            assert!(
-                isize::try_from(capacity).is_ok(),
-                "capacity exceeds isize::MAX bytes"
-            );
-            assert!(capacity >= len, "capacity is smaller than view");
+            let capacity = Self::checked_capacity::<T>(len, capacity);
             let ptr = if len == 0 {
                 NonNull::<T>::dangling().cast::<u8>()
             } else {
@@ -143,25 +161,93 @@ impl Buffer {
         unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, capacity)) }
     }
 
+    /// Creates a buffer retaining an owner for a borrowed mutable typed view.
+    ///
+    /// See [`ScalarBuffer::from_mutable_owner`] for the public constructor. The
+    /// buffer is immutable until [`ScalarBuffer::try_as_mut_slice`] grants
+    /// mutable access to the unique owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity overflows in bytes, exceeds `isize::MAX`, or is
+    /// smaller than the view.
+    pub(crate) fn from_mutable_owner<T, O, F>(owner: O, view: F) -> Self
+    where
+        T: ArrowNativeType,
+        O: Allocation + 'static,
+        F: for<'a> FnOnce(&'a mut O) -> (&'a mut [T], usize),
+    {
+        let mut owner = Arc::new(StoredOwner(owner));
+        let (ptr, len, capacity) = {
+            let stored = Arc::get_mut(&mut owner).expect("fresh owner is unique");
+            let (slice, capacity) = view(&mut stored.0);
+            let len = std::mem::size_of_val(slice);
+            let capacity = Self::checked_capacity::<T>(len, capacity);
+            let ptr = if len == 0 {
+                NonNull::<T>::dangling().cast::<u8>()
+            } else {
+                NonNull::from(slice).cast::<u8>()
+            };
+            (ptr, len, capacity)
+        };
+        let stored_owner: Arc<dyn Allocation> = owner;
+        let owner: Arc<dyn Allocation> = Arc::new(WritableOwner {
+            element: TypeId::of::<T>(),
+            owner: stored_owner,
+        });
+        // SAFETY: The stored owner is fixed, the view is exclusively owned by
+        // this buffer, and its length is valid.
+        unsafe { Self::build_with_arguments(ptr, len, Deallocation::Custom(owner, capacity)) }
+    }
+
+    /// Returns the custom allocation backing this buffer, if any.
+    fn custom_allocation(&self) -> Option<Arc<dyn Allocation>> {
+        match self.data.deallocation() {
+            Deallocation::Custom(owner, _) => Some(Arc::clone(owner)),
+            Deallocation::Standard(_) => None,
+        }
+    }
+
     /// Recovers the owner when this buffer uniquely owns its complete view.
     pub fn try_into_owner<O: Allocation + 'static>(mut self) -> Result<O, Self> {
-        if self.ptr != self.data.ptr().as_ptr() || self.length != self.data.len() {
+        let Some(owner) = self.custom_allocation() else {
             return Err(self);
-        }
-        if Arc::get_mut(&mut self.data).is_none() {
-            return Err(self);
-        }
-        let typed = match self.data.deallocation() {
-            Deallocation::Custom(owner, _) => Arc::clone(owner)
-                .into_any_allocation()
-                .and_then(|owner| owner.downcast::<StoredOwner<O>>().ok()),
-            Deallocation::Standard(_) => None,
         };
-        let Some(typed) = typed else {
+        if self.ptr != self.data.ptr().as_ptr()
+            || self.length != self.data.len()
+            || Arc::get_mut(&mut self.data).is_none()
+        {
             return Err(self);
+        }
+        let Some(any) = owner.into_any_allocation() else {
+            return Err(self);
+        };
+        let stored = match any.downcast::<StoredOwner<O>>() {
+            Ok(stored) => {
+                if Arc::strong_count(&stored) != 2 {
+                    return Err(self);
+                }
+                stored
+            }
+            Err(any) => {
+                let Ok(writable) = any.downcast::<WritableOwner>() else {
+                    return Err(self);
+                };
+                if Arc::strong_count(&writable) != 2 || Arc::strong_count(&writable.owner) != 1 {
+                    return Err(self);
+                }
+                let Some(any) = Arc::clone(&writable.owner).into_any_allocation() else {
+                    return Err(self);
+                };
+                let Ok(stored) = any.downcast::<StoredOwner<O>>() else {
+                    return Err(self);
+                };
+                drop(writable);
+                stored
+            }
         };
         drop(self);
-        Ok(Arc::try_unwrap(typed)
+        Ok(Arc::try_unwrap(stored)
             .ok()
             .expect("private StoredOwner has no other strong references")
             .0)
@@ -234,7 +320,7 @@ impl Buffer {
         deallocation: Deallocation,
     ) -> Self {
         let bytes = unsafe { Bytes::new(ptr, len, deallocation) };
-        let ptr = bytes.as_ptr();
+        let ptr = bytes.ptr().as_ptr().cast_const();
         Buffer {
             ptr,
             data: Arc::new(bytes),
@@ -298,6 +384,36 @@ impl Buffer {
     /// Returns the byte slice stored in this buffer
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.length) }
+    }
+
+    /// Returns a mutable typed view of the complete buffer if it is the unique
+    /// owner of a [`WritableOwner`] view for the same element type.
+    pub(crate) fn try_as_mut_slice<T: ArrowNativeType>(&mut self) -> Option<&mut [T]> {
+        let owner = self.custom_allocation()?;
+        let element_size = std::mem::size_of::<T>();
+        if self.ptr != self.data.ptr().as_ptr()
+            || self.length != self.data.len()
+            || !self.length.is_multiple_of(element_size)
+            || Arc::get_mut(&mut self.data).is_none()
+        {
+            return None;
+        }
+        let writable = owner
+            .into_any_allocation()?
+            .downcast::<WritableOwner>()
+            .ok()?;
+        if writable.element != TypeId::of::<T>()
+            || Arc::strong_count(&writable) != 2
+            || Arc::strong_count(&writable.owner) != 1
+        {
+            return None;
+        }
+        let len = self.length / element_size;
+        // SAFETY: `self` is the unique owner of the complete original view and of
+        // the matching `WritableOwner`, whose inner owner is unique. The pointer
+        // originates from the `&mut [T]` returned by the view closure and stays
+        // valid, fixed and unaliased while `self` is borrowed exclusively.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.data.ptr().as_ptr().cast::<T>(), len) })
     }
 
     pub(crate) fn deallocation(&self) -> &Deallocation {
